@@ -275,6 +275,57 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			}
 
 			finishCurrentBlock(currentBlock);
+
+			// Detect empty streaming response: proxy returned 200 with valid SSE headers
+			// but Node.js received 0 chunks. A legitimate completion always has input > 0
+			// (at minimum the system prompt and user message are tokenized).
+			// Retry with stream: false as fallback.
+			if (output.content.length === 0 && output.usage.input === 0 && !options?.signal?.aborted) {
+				console.warn(
+					`[pi-ai] openai-completions: streaming returned 0 chunks with 0 input tokens ` +
+						`for provider "${model.provider}" model "${model.id}". ` +
+						`Retrying with stream: false (proxy may not support SSE streaming with this client).`,
+				);
+
+				const nonStreamParams = { ...params, stream: false as const };
+				delete (nonStreamParams as Record<string, unknown>).stream_options;
+				const fallbackResp = await client.chat.completions.create(nonStreamParams, {
+					signal: options?.signal,
+				});
+
+				output.responseId = fallbackResp.id;
+				const fallbackChoice = fallbackResp.choices?.[0];
+				if (fallbackChoice?.message?.content) {
+					const textBlock: TextContent = { type: "text", text: fallbackChoice.message.content };
+					output.content.push(textBlock);
+					stream.push({ type: "text_start", contentIndex: 0, partial: output });
+					stream.push({ type: "text_end", contentIndex: 0, content: textBlock.text, partial: output });
+				}
+				if (fallbackChoice?.message?.tool_calls) {
+					for (const tc of fallbackChoice.message.tool_calls) {
+						if (tc.type !== "function") continue;
+						const toolCall: ToolCall = {
+							type: "toolCall",
+							id: tc.id,
+							name: tc.function.name,
+							arguments: JSON.parse(tc.function.arguments || "{}"),
+						};
+						output.content.push(toolCall);
+						const idx = output.content.length - 1;
+						stream.push({ type: "toolcall_start", contentIndex: idx, partial: output });
+						stream.push({ type: "toolcall_end", contentIndex: idx, toolCall, partial: output });
+					}
+				}
+				if (fallbackResp.usage) {
+					output.usage = parseChunkUsage(fallbackResp.usage, model);
+				}
+				if (fallbackChoice?.finish_reason) {
+					const fr = mapStopReason(fallbackChoice.finish_reason);
+					output.stopReason = fr.stopReason;
+					if (fr.errorMessage) output.errorMessage = fr.errorMessage;
+				}
+			}
+
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
